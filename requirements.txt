@@ -2,3 +2,4 @@ fastapi
 duckdb
 python-dotenv
 uvicorn[standard]
+aiofiles
