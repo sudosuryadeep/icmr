@@ -1,221 +1,177 @@
 import os
 import duckdb
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Query
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 import logging
-from typing import Optional
-import uvicorn
 
-# ========== LOGGING SETUP ==========
+load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# ========== LOAD ENV ==========
-load_dotenv()
+# ========== CONFIG ==========
+API_KEY = os.getenv("API_KEY", "@Aerivue")
+DATASET_URL = os.getenv("DATASET_URL", "https://huggingface.co/datasets/learnonix/icmr/resolve/main/icmr.parquet")
+DEPLOYMENT_DATE = datetime.strptime(os.getenv("DEPLOYMENT_DATE", "2026-06-27"), "%Y-%m-%d")
+EXPIRY_DAYS = int(os.getenv("EXPIRY_DAYS", 21))
 
-# ========== CONFIG CLASS ==========
-class Config:
-    API_KEY = os.getenv("API_KEY", "@Aerivue")
-    DATASET_URL = os.getenv("DATASET_URL", "https://huggingface.co/datasets/learnonix/icmr/resolve/main/icmr.parquet")
-    DEPLOYMENT_DATE = datetime.strptime(os.getenv("DEPLOYMENT_DATE", "2026-06-27"), "%Y-%m-%d")
-    EXPIRY_DAYS = int(os.getenv("EXPIRY_DAYS", 21))
-    MEMORY_LIMIT = os.getenv("MEMORY_LIMIT", "200MB")
-    THREADS = int(os.getenv("THREADS", 2))
-    ENABLE_CACHE = os.getenv("ENABLE_CACHE", "true").lower() == "true"
-    PRESERVE_ORDER = os.getenv("PRESERVE_ORDER", "false").lower() == "true"
-    
-    @classmethod
-    def is_api_valid(cls):
-        return datetime.now() < cls.DEPLOYMENT_DATE + timedelta(days=cls.EXPIRY_DAYS)
-    
-    @classmethod
-    def get_expiry_date(cls):
-        return cls.DEPLOYMENT_DATE + timedelta(days=cls.EXPIRY_DAYS)
+def is_api_valid():
+    return datetime.now() < DEPLOYMENT_DATE + timedelta(days=EXPIRY_DAYS)
 
-config = Config()
-
-# ========== GLOBAL DUCKDB CONNECTION ==========
+# ========== GLOBAL CONNECTION & CACHE ==========
 con = None
+TABLE_EXISTS = False
 
-# ========== LIFESPAN MANAGER ==========
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global con
+    global con, TABLE_EXISTS
     logger.info("🟢 Initializing DuckDB...")
     
+    con = duckdb.connect()
+    con.execute("PRAGMA memory_limit='400MB'")  # Render free tier ke hisaab se
+    con.execute("PRAGMA threads=2")
+    con.execute("SET enable_object_cache=true")
+    con.execute("INSTALL httpfs; LOAD httpfs;")
+    
+    # 🔥 FIX 1: Preload and Cache Dataset as Persistent Table
+    logger.info("📥 Loading dataset into memory (this may take 10-15 sec first time)...")
     try:
-        con = duckdb.connect()
-        con.execute(f"PRAGMA memory_limit='{config.MEMORY_LIMIT}'")
-        con.execute(f"PRAGMA threads={config.THREADS}")
-        con.execute(f"SET enable_object_cache={str(config.ENABLE_CACHE).lower()}")
-        con.execute(f"SET preserve_insertion_order={str(config.PRESERVE_ORDER).lower()}")
-        con.execute("INSTALL httpfs; LOAD httpfs;")
+        con.execute(f"""
+            CREATE OR REPLACE TABLE icmr_data AS 
+            SELECT * FROM read_parquet('{DATASET_URL}')
+        """)
+        TABLE_EXISTS = True
+        logger.info("✅ Dataset loaded successfully!")
         
-        # Test Dataset Connection
-        test_query = f"SELECT 1 FROM read_parquet('{config.DATASET_URL}') LIMIT 1"
-        con.execute(test_query).fetchone()
-        logger.info("🟢 Dataset connection verified!")
+        # 🔥 FIX 2: Create Indexes for fast search
+        con.execute("CREATE INDEX IF NOT EXISTS idx_phone ON icmr_data(phoneNumber)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_aadhar ON icmr_data(aadharNumber)")
+        logger.info("✅ Indexes created!")
+        
+        # Get row count
+        count = con.execute("SELECT COUNT(*) FROM icmr_data").fetchone()[0]
+        logger.info(f"📊 Total rows: {count}")
         
     except Exception as e:
-        logger.error(f"🔴 Database initialization failed: {e}")
-        raise
-    
-    logger.info("🟢 DuckDB ready!")
+        logger.error(f"❌ Dataset load failed: {e}")
+        TABLE_EXISTS = False
     
     yield
-    
-    logger.info("🟡 Closing DuckDB connection...")
     con.close()
 
-# ========== FASTAPI APP ==========
-app = FastAPI(
-    title="ICMR Data Search API",
-    description="Search ICMR dataset by phone, aadhar, or generic query",
-    version="2.0.0",
-    lifespan=lifespan
-)
+app = FastAPI(lifespan=lifespan)
 
-# ========== MIDDLEWARE ==========
+# ========== MIDDLEWARE: Performance Logger ==========
 @app.middleware("http")
-async def log_requests(request: Request, call_next):
-    logger.info(f"{request.method} {request.url.path}")
+async def log_performance(request, call_next):
+    start = datetime.now()
     response = await call_next(request)
+    duration = (datetime.now() - start).total_seconds()
+    logger.info(f"⏱️ {request.method} {request.url.path} took {duration:.2f}s")
     return response
 
-# ========== EXCEPTION HANDLERS ==========
-@app.exception_handler(HTTPException)
-async def http_exception_handler(request, exc):
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={
-            "status": "error",
-            "message": exc.detail,
-            "developer": {"name": "@Aerivue", "team": "TEAM DARK KNIGHT APIs"}
-        }
-    )
-
-@app.exception_handler(Exception)
-async def general_exception_handler(request, exc):
-    logger.error(f"Unhandled exception: {exc}")
-    return JSONResponse(
-        status_code=500,
-        content={
-            "status": "error",
-            "message": "Internal server error. Check logs.",
-            "developer": {"name": "@Aerivue", "team": "TEAM DARK KNIGHT APIs"}
-        }
-    )
-
-# ========== HELPER FUNCTIONS ==========
-def validate_request(key: str):
-    """Validate API key and expiry"""
-    if key != config.API_KEY:
-        raise HTTPException(status_code=401, detail="Invalid or missing API key")
-    
-    if not config.is_api_valid():
-        raise HTTPException(
-            status_code=403,
-            detail=f"API expired on {config.get_expiry_date().strftime('%Y-%m-%d')}. Valid for 3 weeks only."
-        )
-
+# ========== SEARCH FUNCTION ==========
 def search_dataset(search_term: str):
-    """Execute search query"""
-    query = f"""
-        SELECT name, fathersName, phoneNumber, aadharNumber, address, 
-               district, pincode, state, town 
-        FROM read_parquet('{config.DATASET_URL}')
-        WHERE phoneNumber = ? OR aadharNumber = ?
-        LIMIT 1
+    """Optimized search using indexed cached table"""
+    global TABLE_EXISTS
+    
+    if not TABLE_EXISTS:
+        raise Exception("Dataset not loaded. Please try again.")
+    
+    # 🔥 FIX 3: Use indexed columns with wildcard search
+    query = """
+        SELECT name, fathersName, phoneNumber, aadharNumber, 
+               address, district, pincode, state, town 
+        FROM icmr_data
+        WHERE phoneNumber = ? 
+           OR aadharNumber = ?
+           OR LOWER(name) LIKE LOWER(?)
+           OR LOWER(district) LIKE LOWER(?)
+           OR LOWER(state) LIKE LOWER(?)
+        LIMIT 5
     """
-    result = con.execute(query, [search_term, search_term]).fetchall()
+    
+    # For partial matches, add % around term
+    like_term = f"%{search_term}%"
+    result = con.execute(query, [
+        search_term,          # phoneNumber exact
+        search_term,          # aadharNumber exact
+        like_term,            # name partial
+        like_term,            # district partial
+        like_term             # state partial
+    ]).fetchall()
     
     if not result:
         return None
     
     columns = [desc[0] for desc in con.description]
-    return dict(zip(columns, result[0]))
+    return [dict(zip(columns, row)) for row in result]
 
-# ========== ROUTES ==========
+# ========== ENDPOINTS ==========
 @app.get("/")
-async def home(key: str = Query(..., description="API Key required")):
-    """Health check endpoint"""
-    validate_request(key)
-    return {
-        "status": "success",
-        "message": "API Live!",
-        "endpoints": ["/search", "/stats"],
-        "expires_on": config.get_expiry_date().strftime("%Y-%m-%d"),
-        "developer": {"name": "@Aerivue", "team": "TEAM DARK KNIGHT APIs"}
-    }
+def home(key: str = Query(...)):
+    if key != API_KEY:
+        raise HTTPException(401, "Invalid API key")
+    if not is_api_valid():
+        raise HTTPException(403, f"API expired. Valid till {DEPLOYMENT_DATE + timedelta(days=EXPIRY_DAYS)}")
+    return {"status": "success", "message": "API Live! Use /search", "rows_loaded": "check /stats"}
 
 @app.get("/search")
-async def search_data(
-    key: str = Query(..., description="API Key required"),
-    number: Optional[str] = Query(None, description="Search by Phone Number"),
-    aadhar: Optional[str] = Query(None, description="Search by Aadhar Number"),
-    q: Optional[str] = Query(None, description="Generic search")
+async def search(
+    key: str = Query(...),
+    number: str = Query(None),
+    aadhar: str = Query(None),
+    q: str = Query(None)
 ):
-    """Search ICMR dataset by phone, aadhar, or generic term"""
-    validate_request(key)
-    
+    # Validation
+    if key != API_KEY:
+        raise HTTPException(401, "Invalid API key")
+    if not is_api_valid():
+        raise HTTPException(403, "API expired")
     if not number and not aadhar and not q:
-        raise HTTPException(
-            status_code=400,
-            detail="Provide at least one: number, aadhar, or q parameter"
-        )
+        raise HTTPException(400, "Provide number, aadhar, or q")
     
     search_term = q or number or aadhar
-    logger.info(f"🔍 Searching for: {search_term}")
     
     try:
-        data = search_dataset(search_term)
+        results = search_dataset(search_term)
         
-        if not data:
+        if not results:
             return {
                 "status": "error",
-                "message": f"'{search_term}' not found in database.",
+                "message": f"'{search_term}' not found",
                 "developer": {"name": "@Aerivue", "team": "TEAM DARK KNIGHT APIs"}
             }
         
         return {
             "status": "success",
-            "data": data,
+            "count": len(results),
+            "data": results,
             "developer": {"name": "@Aerivue", "team": "TEAM DARK KNIGHT APIs"}
         }
-        
     except Exception as e:
         logger.error(f"Search error: {e}")
-        return {
-            "status": "error",
-            "message": f"Database query failed: {str(e)}",
-            "developer": {"name": "@Aerivue", "team": "TEAM DARK KNIGHT APIs"}
-        }
+        return {"status": "error", "message": str(e)}
 
 @app.get("/stats")
-async def stats(key: str = Query(..., description="API Key required")):
-    """Get API statistics and system info"""
-    validate_request(key)
+def stats(key: str = Query(...)):
+    if key != API_KEY:
+        raise HTTPException(401, "Invalid API key")
+    
+    row_count = con.execute("SELECT COUNT(*) FROM icmr_data").fetchone()[0]
     return {
         "status": "success",
-        "stats": {
-            "deployment_date": config.DEPLOYMENT_DATE.strftime("%Y-%m-%d"),
-            "expiry_date": config.get_expiry_date().strftime("%Y-%m-%d"),
-            "days_remaining": (config.get_expiry_date() - datetime.now()).days,
-            "is_valid": config.is_api_valid(),
-            "memory_limit": config.MEMORY_LIMIT,
-            "threads": config.THREADS
-        },
-        "developer": {"name": "@Aerivue", "team": "TEAM DARK KNIGHT APIs"}
+        "rows": row_count,
+        "expires_on": (DEPLOYMENT_DATE + timedelta(days=EXPIRY_DAYS)).strftime("%Y-%m-%d"),
+        "days_remaining": (DEPLOYMENT_DATE + timedelta(days=EXPIRY_DAYS) - datetime.now()).days
     }
 
-# ========== RUN COMMAND ==========
-if __name__ == "__main__":
-    uvicorn.run(
-        "main:app",
-        host=os.getenv("HOST", "0.0.0.0"),
-        port=int(os.getenv("PORT", 8000)),
-        reload=os.getenv("RELOAD", "false").lower() == "true"
-    )
+# ========== OPTIONAL: Pre-warm endpoint ==========
+@app.get("/warmup")
+def warmup(key: str = Query(...)):
+    """First request ko fast banane ke liye"""
+    if key != API_KEY:
+        raise HTTPException(401, "Invalid API key")
+    con.execute("SELECT COUNT(*) FROM icmr_data").fetchone()
+    return {"status": "success", "message": "Cache warmed up!"}
