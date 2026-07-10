@@ -22,7 +22,7 @@ class Config:
     DATASET_URL = os.getenv("DATASET_URL", "https://huggingface.co/datasets/learnonix/icmr/resolve/main/icmr.parquet")
     DEPLOYMENT_DATE = datetime.strptime(os.getenv("DEPLOYMENT_DATE", "2026-06-27"), "%Y-%m-%d")
     EXPIRY_DAYS = int(os.getenv("EXPIRY_DAYS", 21))
-    MEMORY_LIMIT = os.getenv("MEMORY_LIMIT", "800MB")
+    MEMORY_LIMIT = os.getenv("MEMORY_LIMIT", "200MB")
     THREADS = int(os.getenv("THREADS", 2))
     ENABLE_CACHE = os.getenv("ENABLE_CACHE", "true").lower() == "true"
     PRESERVE_ORDER = os.getenv("PRESERVE_ORDER", "false").lower() == "true"
